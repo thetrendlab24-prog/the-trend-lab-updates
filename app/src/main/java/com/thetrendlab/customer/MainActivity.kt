@@ -356,8 +356,7 @@ class MainActivity : Activity() {
             webView.restoreState(savedInstanceState)
             webView.post { webView.reload() }
         }
-        restorePendingUpdateDownload()
-        checkForMandatoryUpdate(false)
+        // Store builds do not self-update: Indus handles app updates.
     }
 
     private fun routeNavigation(uri: Uri): Boolean {
@@ -592,7 +591,10 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun checkForUpdate() {
-            checkForMandatoryUpdate(true)        }
+            runOnUiThread {
+                Toast.makeText(this@MainActivity, "Updates are available through the app store.", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     private fun checkForMandatoryUpdate(showLatestMessage: Boolean) {

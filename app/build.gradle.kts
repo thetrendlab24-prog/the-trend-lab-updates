@@ -39,8 +39,8 @@ android {
         applicationId = "com.thetrendlab.customer"
         minSdk = 23
         targetSdk = 35
-        versionCode = 53
-        versionName = "2.13.10"
+        versionCode = 54
+        versionName = "2.13.11"
     }
 
     buildTypes {
