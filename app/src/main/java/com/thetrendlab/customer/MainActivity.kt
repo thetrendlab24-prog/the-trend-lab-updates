@@ -52,6 +52,7 @@ import java.util.Locale
 
 class MainActivity : Activity() {
     private lateinit var webView: WebView
+    private var rootLayout: FrameLayout? = null
     private lateinit var swipeRefresh: SwipeRefreshLayout
     private lateinit var pageProgress: ProgressBar
     private var downloadPoller: Runnable? = null
@@ -84,11 +85,25 @@ class MainActivity : Activity() {
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
 
         val root = FrameLayout(this)
+        rootLayout = root
         swipeRefresh = SwipeRefreshLayout(this).apply {
             setColorSchemeColors(Color.rgb(184, 145, 65), Color.rgb(65, 35, 78))
             setProgressBackgroundColorSchemeColor(Color.WHITE)
         }
-        webView = WebView(this)
+        webView = try {
+            WebView(this)
+        } catch (e: Exception) {
+            // Missing/disabled WebView provider must not crash at launch.
+            val msg = TextView(this).apply {
+                text = "The Trend Lab\n\nPlease update Android System WebView from your app store, then reopen the app."
+                gravity = Gravity.CENTER
+                setPadding(dp(32), dp(32), dp(32), dp(32))
+                textSize = 16f
+            }
+            root.addView(msg, FrameLayout.LayoutParams(-1, -1))
+            setContentView(root)
+            return
+        }
         webView.layoutParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
@@ -513,8 +528,10 @@ class MainActivity : Activity() {
         val cm = connectivityManager ?: return false
         val network = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(network) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        // Do not require NET_CAPABILITY_VALIDATED: emulators, VPNs and some
+        // review networks report it false even with working internet, which
+        // covered the app with the offline panel at launch.
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
     private fun refreshConnectivity(root: FrameLayout) {
@@ -863,24 +880,12 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (::webView.isInitialized) {
-            (webView.parent as? FrameLayout)?.let { refreshConnectivity(it) }
+            rootLayout?.let { refreshConnectivity(it) }
             if (refreshOnNextResume) {
                 refreshOnNextResume = false
                 val currentUrl = webView.url.orEmpty()
                 if (currentUrl.startsWith("https://the-trend-lab.thetrendlab24.workers.dev/") && hasValidatedInternet()) {
                     webView.reload()
-                }
-            }
-        }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) {
-            if (updatePrefs.getBoolean("install_pending", false)) {
-                val path = updatePrefs.getString("apk_path", null)
-                val expected = updatePrefs.getString("expected_sha256", null)
-                val file = path?.let { File(it) }
-                if (file != null && file.exists() && verifyDownloadedApk(Uri.fromFile(file), expected)) {
-                    downloadedApkFile = file
-                    updatePrefs.edit().putBoolean("install_pending", false).apply()
-                    Handler(Looper.getMainLooper()).postDelayed({ launchInstallerOrShowButton() }, 350)
                 }
             }
         }
