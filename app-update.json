@@ -1,8 +1,8 @@
 {
-  "versionCode": 54,
-  "versionName": "2.13.11",
-  "apkUrl": "https://github.com/thetrendlab24-prog/the-trend-lab-updates/releases/download/customer-v2.13.11/app-release.apk",
-  "apkSha256": "4080640118d5536cf11d7ba17a94a51750e538309c967558ff75814233988e25",
-  "releaseNotes": "The Trend Lab Customer App v2.13.11 is available.",
+  "versionCode": 55,
+  "versionName": "2.13.12",
+  "apkUrl": "https://github.com/thetrendlab24-prog/the-trend-lab-updates/releases/download/customer-v2.13.12/app-release.apk",
+  "apkSha256": "24e2ac50f7de24c3aff518dbb307f9043d78e15bc4e24447ca09279910bc107a",
+  "releaseNotes": "The Trend Lab Customer App v2.13.12 is available.",
   "forceUpdate": false
 }
