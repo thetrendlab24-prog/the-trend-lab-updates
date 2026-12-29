@@ -55,15 +55,6 @@ class MainActivity : Activity() {
     private var rootLayout: FrameLayout? = null
     private lateinit var swipeRefresh: SwipeRefreshLayout
     private lateinit var pageProgress: ProgressBar
-    private var downloadPoller: Runnable? = null
-    private var progressDialog: ProgressDialog? = null
-    private val updatePrefs by lazy { getSharedPreferences("ttl_update", Context.MODE_PRIVATE) }
-    private var downloadThread: Thread? = null
-    private var downloadedApkFile: File? = null
-    private var pendingInstallUri: Uri? = null
-    private var pendingDownloadUrl: String? = null
-    private var pendingExpectedSha256: String? = null
-    private var updateDialogVisible = false
     private var offlineOverlay: View? = null
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -404,8 +395,7 @@ class MainActivity : Activity() {
 
         return try {
             val intent = when (scheme) {
-                "http", "https", "tel", "mailto", "sms", "smsto", "upi", "market" -> Intent(Intent.ACTION_VIEW, uri)
-                "intent" -> Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
+                "tel", "mailto" -> Intent(Intent.ACTION_VIEW, uri)
                 else -> return true
             }
             // Do not gate launches on resolveActivity(): package visibility can hide valid handlers.            startActivity(intent)
@@ -614,269 +604,6 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun checkForMandatoryUpdate(showLatestMessage: Boolean) {
-        Thread {
-            var connection: HttpURLConnection? = null
-            try {
-                connection = (URL("https://raw.githubusercontent.com/thetrendlab24-prog/the-trend-lab-updates/fresh-customer-app-cloud-build/app-update.json").openConnection() as HttpURLConnection)
-                connection.connectTimeout = 12000
-                connection.readTimeout = 12000
-                connection.requestMethod = "GET"
-                connection.setRequestProperty("Accept", "application/json")
-                connection.setRequestProperty("Cache-Control", "no-cache")
-                val code = connection.responseCode
-                if (code !in 200..299) throw IllegalStateException("Update server returned HTTP $code")
-                val body = connection.inputStream.bufferedReader().use { it.readText() }
-                val update = JSONObject(body)
-                val latestCode = update.optInt("versionCode", 0)
-                val currentInfo = packageManager.getPackageInfo(packageName, 0)
-                val currentCode = if (Build.VERSION.SDK_INT >= 28) currentInfo.longVersionCode.toInt() else @Suppress("DEPRECATION") currentInfo.versionCode
-                if (latestCode <= 0) throw IllegalStateException("Invalid update version information")
-                if (latestCode > currentCode) {
-                    val name = update.optString("versionName", "New version")
-                    val notes = update.optString("releaseNotes", "Important improvements and fixes.")
-                    val apkUrl = update.optString("apkUrl")
-                    val apkSha256 = update.optString("apkSha256").lowercase(Locale.ROOT)
-                    val forced = update.optBoolean("forceUpdate", false)
-                    runOnUiThread { showUpdateDialog(name, notes, apkUrl, apkSha256, forced) }
-                } else {
-                    // Metadata is at or below the installed build: discard any stale installer
-                    // state left behind after Android completed a previous update.
-                    runOnUiThread {
-                        clearPendingUpdateDownload(true)
-                        if (showLatestMessage) Toast.makeText(this, "You're using the latest version.", Toast.LENGTH_LONG).show()
-                    }
-                }
-            } catch (e: Exception) {
-                if (showLatestMessage) {
-                    val message = e.message ?: "Please check your internet connection."
-                    runOnUiThread { Toast.makeText(this, "Update check failed: $message", Toast.LENGTH_LONG).show() }
-                }
-            } finally {
-                connection?.disconnect()
-            }
-        }.start()
-    }
-
-    private fun showUpdateDialog(version: String, notes: String, apkUrl: String, apkSha256: String, forced: Boolean) {
-        if (isFinishing || updateDialogVisible || apkUrl.isBlank()) return
-        updateDialogVisible = true
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("Update required — The Trend Lab")
-            .setMessage("Version $version is available.\n\n$notes\n\nPlease update to continue using the app.")
-            .setPositiveButton("Update Now") { _, _ -> startUpdateDownload(apkUrl, apkSha256) }
-            .setCancelable(!forced)
-            .create()
-        if (!forced) dialog.setButton(AlertDialog.BUTTON_NEGATIVE, "Later") { _, _ -> updateDialogVisible = false }
-        dialog.setOnCancelListener { updateDialogVisible = false }
-        dialog.setOnDismissListener { updateDialogVisible = false }
-        dialog.show()
-        if (forced) dialog.setCanceledOnTouchOutside(false)
-    }
-
-    private fun startUpdateDownload(apkUrl: String, expectedSha256: String) {
-        val parsed = try { Uri.parse(apkUrl) } catch (_: Exception) { null }
-        if (parsed == null || parsed.scheme != "https" || parsed.host !in listOf("github.com", "objects.githubusercontent.com")) {
-            Toast.makeText(this, "The update download link is invalid.", Toast.LENGTH_LONG).show()
-            return
-        }
-        // Download the verified APK inside the app; do not redirect the user to GitHub/browser.
-        enqueueUpdateDownload(parsed.toString(), expectedSha256)
-    }
-
-    private fun enqueueUpdateDownload(apkUrl: String, expectedSha256: String) {
-        if (downloadThread?.isAlive == true) {
-            Toast.makeText(this, "Update download is already running.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        pendingExpectedSha256 = expectedSha256
-        showDownloadProgress()
-        progressDialog?.progress = 0
-        progressDialog?.setMessage("Connecting securely to update server…")
-        downloadThread = Thread {
-            var connection: HttpURLConnection? = null
-            val target = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir, "TheTrendLab-update.apk")
-            val temp = File(target.parentFile, "TheTrendLab-update.apk.part")
-            try {
-                connection = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
-                    instanceFollowRedirects = true
-                    connectTimeout = 20000
-                    readTimeout = 30000
-                    requestMethod = "GET"
-                    setRequestProperty("User-Agent", "TheTrendLab-Android-Updater")
-                    setRequestProperty("Accept", "application/vnd.android.package-archive, application/octet-stream")
-                    setRequestProperty("Cache-Control", "no-cache")
-                }
-                val code = connection.responseCode
-                if (code !in 200..299) throw IllegalStateException("Update server HTTP $code")
-                val total = connection.contentLengthLong
-                connection.inputStream.use { input ->                    FileOutputStream(temp).use { output ->
-                        val buffer = ByteArray(16384)
-                        var count: Long = 0
-                        while (true) {
-                            if (Thread.currentThread().isInterrupted) throw InterruptedException("Download cancelled")
-                            val n = input.read(buffer)
-                            if (n < 0) break
-                            output.write(buffer, 0, n)
-                            count += n
-                            val pct = if (total > 0) ((count * 100) / total).toInt().coerceIn(0, 100) else -1
-                            runOnUiThread {
-                                progressDialog?.let { dialog ->
-                                    if (pct >= 0) dialog.progress = pct
-                                    dialog.setMessage(if (total > 0) "Downloaded ${count / 1024} KB of ${total / 1024} KB" else "Downloaded ${count / 1024} KB")
-                                }
-                            }
-                        }
-                        output.fd.sync()
-                    }
-                }
-                if (!temp.exists() || temp.length() <= 0) throw IllegalStateException("The server returned an empty APK.")
-                if (target.exists()) target.delete()
-                if (!temp.renameTo(target)) throw IllegalStateException("Could not save the downloaded APK.")
-                if (!verifyDownloadedApk(Uri.fromFile(target), expectedSha256)) {
-                    target.delete()
-                    throw SecurityException("APK verification failed. Installation blocked.")
-                }
-                downloadedApkFile = target
-                updatePrefs.edit().putString("apk_path", target.absolutePath)
-                    .putString("expected_sha256", expectedSha256).putBoolean("install_pending", true).apply()
-                runOnUiThread {
-                    progressDialog?.dismiss()
-                    progressDialog = null
-                    Toast.makeText(this, "Update downloaded and verified.", Toast.LENGTH_LONG).show()
-                    launchInstallerOrShowButton()
-                }
-            } catch (e: Exception) {
-                temp.delete()
-                runOnUiThread {
-                    progressDialog?.dismiss()
-                    progressDialog = null
-                    Toast.makeText(this, "Update download failed: ${e.message ?: "Please retry"}", Toast.LENGTH_LONG).show()
-                }
-            } finally {
-                connection?.disconnect()
-            }
-        }.also { it.start() }
-    }
-
-    private fun showDownloadProgress() {
-        if (isFinishing || isDestroyed) return
-        if (progressDialog == null) {
-            progressDialog = ProgressDialog(this).apply {
-                setTitle("The Trend Lab update")
-                setMessage("Connecting securely to update server…")
-                setProgressStyle(ProgressDialog.STYLE_HORIZONTAL)
-                max = 100
-                setCancelable(false)
-                setButton(ProgressDialog.BUTTON_NEGATIVE, "Cancel") { _, _ ->
-                    downloadThread?.interrupt()
-                    downloadThread = null
-                    progressDialog = null
-                }
-            }
-        }
-        if (progressDialog?.isShowing != true) progressDialog?.show()
-    }
-
-    private fun clearPendingUpdateDownload(deleteFile: Boolean = true) {
-        val path = updatePrefs.getString("apk_path", null)
-        updatePrefs.edit()
-            .remove("apk_path")
-            .remove("expected_sha256")
-            .putBoolean("install_pending", false)
-            .apply()
-        downloadedApkFile = null
-        if (deleteFile && !path.isNullOrBlank()) {
-            try { File(path).delete() } catch (_: Exception) {}
-        }
-    }
-
-    private fun restorePendingUpdateDownload() {
-        val path = updatePrefs.getString("apk_path", null) ?: return
-        val file = File(path)
-        if (!file.exists() || file.length() <= 0) {
-            clearPendingUpdateDownload(false)
-            return
-        }
-        try {
-            val installedInfo = packageManager.getPackageInfo(packageName, 0)
-            val installedCode = if (Build.VERSION.SDK_INT >= 28) installedInfo.longVersionCode else @Suppress("DEPRECATION") installedInfo.versionCode.toLong()
-            val archiveInfo = packageManager.getPackageArchiveInfo(file.absolutePath, 0)
-            val downloadedCode = if (archiveInfo == null) -1L else if (Build.VERSION.SDK_INT >= 28) archiveInfo.longVersionCode else @Suppress("DEPRECATION") archiveInfo.versionCode.toLong()
-            // An APK already installed (or older) must never be offered again after restart.
-            if (downloadedCode <= installedCode) {
-                clearPendingUpdateDownload(true)
-                return
-            }
-            downloadedApkFile = file
-            showInstallReadyDialog()        } catch (_: Exception) {
-            clearPendingUpdateDownload(true)
-        }
-    }
-
-    private fun launchInstallerOrShowButton() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
-            AlertDialog.Builder(this)
-                .setTitle("Allow update installation")
-                .setMessage("Enable ‘Allow from this source’ for The Trend Lab. Return here and the verified update installer will open automatically.")
-                .setPositiveButton("Open Settings") { _, _ ->
-                    try {
-                        startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
-                    } catch (_: Exception) {
-                        Toast.makeText(this, "Open Settings > Install unknown apps > The Trend Lab and allow it.", Toast.LENGTH_LONG).show()
-                    }
-                }
-                .setNegativeButton("Later", null)
-                .show()
-            return
-        }
-        installDownloadedUpdate()
-    }
-
-    private fun showInstallReadyDialog() {
-        AlertDialog.Builder(this)
-            .setTitle("Update downloaded")
-            .setMessage("The update is downloaded and verified. Tap Install Update to open Android's installer.")
-            .setPositiveButton("Install Update") { _, _ -> launchInstallerOrShowButton() }
-            .setNegativeButton("Later", null)
-            .show()
-    }
-
-    private fun verifyDownloadedApk(uri: Uri, expected: String?): Boolean {
-        if (expected.isNullOrBlank() || !expected.matches(Regex("^[a-f0-9]{64}$"))) return false
-        return try {
-            val digest = MessageDigest.getInstance("SHA-256")
-            contentResolver.openInputStream(uri)?.use { input ->
-                val buffer = ByteArray(8192)
-                while (true) {
-                    val n = input.read(buffer)
-                    if (n < 0) break
-                    digest.update(buffer, 0, n)
-                }
-            } ?: return false
-            digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }.equals(expected, true)
-        } catch (_: Exception) { false }
-    }
-
-    private fun installDownloadedUpdate() {
-        val file = downloadedApkFile ?: updatePrefs.getString("apk_path", null)?.let { File(it) }
-        if (file == null || !file.exists()) {
-            showInstallReadyDialog()
-            return
-        }
-        try {
-            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
-            val install = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
-                setDataAndType(uri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                putExtra(Intent.EXTRA_RETURN_RESULT, true)
-            }
-            startActivityForResult(install, 901)
-        } catch (_: Exception) {
-            showInstallReadyDialog()
-        }
-    }
-
     override fun onResume() {
         super.onResume()
         if (::webView.isInitialized) {
@@ -888,12 +615,6 @@ class MainActivity : Activity() {
                     webView.reload()
                 }
             }
-        }
-        val url = pendingDownloadUrl
-        if (!url.isNullOrBlank()) {
-            pendingDownloadUrl = null
-            enqueueUpdateDownload(url, pendingExpectedSha256 ?: "")
-            pendingExpectedSha256 = null
         }
     }
     override fun onPause() {
@@ -925,7 +646,6 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        downloadThread?.interrupt()
         try { networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) } } catch (_: Exception) { }
         if (::webView.isInitialized) {
             webView.stopLoading()
